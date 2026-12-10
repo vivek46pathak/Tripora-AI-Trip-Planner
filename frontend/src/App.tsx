@@ -367,22 +367,41 @@ function DayInteractiveMap({
   useEffect(() => {
     let cancelled = false
 
-    async function photonSearch(query: string, bias?: { lat: number; lon: number }) {
-      const params = new URLSearchParams({ q: query, limit: '8' })
+    // Use Nominatim instead of Photon. The deployed browser was receiving
+    // ERR_CONNECTION_REFUSED from photon.komoot.io. Nominatim returns the
+    // same coordinates in a different response shape, normalized below.
+    async function searchMapPlaces(query: string, bias?: { lat: number; lon: number }) {
+      const params = new URLSearchParams({
+        q: query,
+        format: 'jsonv2',
+        limit: '8',
+        addressdetails: '1',
+        countrycodes: 'in'
+      })
+
       if (bias) {
-        params.set('lat', String(bias.lat))
-        params.set('lon', String(bias.lon))
+        // A soft viewbox prioritizes the selected destination without
+        // excluding nearby matches that fall just outside the box.
+        params.set('viewbox', `${bias.lon - 1},${bias.lat + 1},${bias.lon + 1},${bias.lat - 1}`)
       }
 
       const response = await fetch(
-        `https://photon.komoot.io/api/?${params.toString()}`
+        `https://nominatim.openstreetmap.org/search?${params.toString()}`,
+        { headers: { Accept: 'application/json' } }
       )
+
+      if (response.status === 429) {
+        throw new Error('The map place-search service is busy. Please wait a moment and try again.')
+      }
       if (!response.ok) {
-        throw new Error('The place search service is unavailable.')
+        throw new Error(`Place search failed (${response.status}). Please try again.`)
       }
 
       const data = await response.json()
-      return (Array.isArray(data?.features) ? data.features : []) as PhotonFeature[]
+      return (Array.isArray(data) ? data : []).map((item: any) => ({
+        geometry: { coordinates: [Number(item.lon), Number(item.lat)] },
+        properties: { name: item.name, display_name: item.display_name }
+      })) as PhotonFeature[]
     }
 
     async function loadMapStops() {
@@ -394,7 +413,7 @@ function DayInteractiveMap({
 
       try {
         // First locate the destination. Every itinerary stop must be near this point.
-        const destinationFeatures = await photonSearch(`${destination}, India`)
+        const destinationFeatures = await searchMapPlaces(`${destination}, India`)
         const destinationCandidates = destinationFeatures
           .map((feature) => getFeatureCoordinates(feature))
           .filter((point): point is { lat: number; lon: number } => point !== null)
@@ -411,13 +430,13 @@ function DayInteractiveMap({
 
           // Include the destination in the search phrase first. This reduces
           // same-name matches from other cities or countries.
-          const contextualFeatures = await photonSearch(
+          const contextualFeatures = await searchMapPlaces(
             `${activity.name}, ${destination}, India`,
             destinationCenter
           )
           const features = contextualFeatures.length > 0
             ? contextualFeatures
-            : await photonSearch(activity.name, destinationCenter)
+            : await searchMapPlaces(activity.name, destinationCenter)
           const nearbyCandidates = features
             .map((feature) => {
               const point = getFeatureCoordinates(feature)
@@ -445,7 +464,7 @@ function DayInteractiveMap({
           }
 
           // Keep requests spaced to avoid hammering the public geocoder.
-          await new Promise((resolve) => window.setTimeout(resolve, 350))
+          await new Promise((resolve) => window.setTimeout(resolve, 1100))
         }
 
         if (cancelled) return
