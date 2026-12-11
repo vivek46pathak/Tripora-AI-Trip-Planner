@@ -60,6 +60,7 @@ import {
 
 import { auth, db } from './firebase'
 
+
 // ==========================================
 // TYPES
 // ==========================================
@@ -291,37 +292,43 @@ type PhotonFeature = {
   properties?: Record<string, unknown>
 }
 
-// Share one Nominatim request queue across every day map. This prevents
-// multiple itinerary maps from sending overlapping requests on first render.
+// Nominatim is the only geocoder used by the itinerary map.
+// Photon was unreachable on the user's phone, while Nominatim returned valid
+// OpenStreetMap results. Cache identical searches and serialize requests to
+// respect Nominatim's public-service usage limit.
 let nominatimRequestQueue: Promise<void> = Promise.resolve()
 let lastNominatimRequestAt = 0
-
+const nominatimCache = new globalThis.Map<string, PhotonFeature[]>()
 function searchNominatimPlaces(
   query: string,
   bias?: { lat: number; lon: number }
 ): Promise<PhotonFeature[]> {
+  const params = new URLSearchParams({
+    q: query,
+    format: 'jsonv2',
+    limit: '10',
+    addressdetails: '1',
+    countrycodes: 'in',
+    'accept-language': 'en'
+  })
+
+  if (bias) {
+    // A soft viewbox ranks nearby places higher without excluding them.
+    params.set(
+      'viewbox',
+      `${bias.lon - 1.2},${bias.lat + 1.2},${bias.lon + 1.2},${bias.lat - 1.2}`
+    )
+  }
+
+  const cacheKey = `${query.toLowerCase().trim()}|${bias ? `${bias.lat.toFixed(2)},${bias.lon.toFixed(2)}` : 'no-bias'}`
+  const cached = nominatimCache.get(cacheKey)
+  if (cached) return Promise.resolve(cached)
+
   const request = nominatimRequestQueue.then(async () => {
     const elapsed = Date.now() - lastNominatimRequestAt
     const wait = Math.max(0, 1100 - elapsed)
     if (wait) {
       await new Promise(resolve => window.setTimeout(resolve, wait))
-    }
-
-    const params = new URLSearchParams({
-      q: query,
-      format: 'jsonv2',
-      limit: '10',
-      addressdetails: '1',
-      countrycodes: 'in',
-      'accept-language': 'en'
-    })
-
-    if (bias) {
-      // A soft viewbox ranks nearby places higher without excluding them.
-      params.set(
-        'viewbox',
-        `${bias.lon - 1.2},${bias.lat + 1.2},${bias.lon + 1.2},${bias.lat - 1.2}`
-      )
     }
 
     lastNominatimRequestAt = Date.now()
@@ -338,7 +345,7 @@ function searchNominatimPlaces(
     }
 
     const data = await response.json()
-    return (Array.isArray(data) ? data : []).map((item: any) => ({
+    const features = (Array.isArray(data) ? data : []).map((item: any) => ({
       geometry: { coordinates: [Number(item.lon), Number(item.lat)] },
       properties: {
         name: item.name,
@@ -347,6 +354,9 @@ function searchNominatimPlaces(
         class: item.class
       }
     })) as PhotonFeature[]
+
+    nominatimCache.set(cacheKey, features)
+    return features
   })
 
   // Keep the queue usable after a failed request while returning the original
@@ -355,45 +365,10 @@ function searchNominatimPlaces(
   return request
 }
 
-// Photon is the primary geocoder because it handles partial and landmark
-// names more reliably in mobile browsers. Nominatim remains a fallback.
 async function searchMapPlaces(
   query: string,
   bias?: { lat: number; lon: number }
 ): Promise<PhotonFeature[]> {
-  const params = new URLSearchParams({ q: query, limit: '10', lang: 'en' })
-  if (bias) {
-    params.set('lat', String(bias.lat))
-    params.set('lon', String(bias.lon))
-  }
-
-  try {
-    const response = await fetch(`https://photon.komoot.io/api/?${params.toString()}`, {
-      headers: { Accept: 'application/json' }
-    })
-    if (response.ok) {
-      const data = await response.json()
-      const features = Array.isArray(data?.features) ? data.features : []
-      if (features.length > 0) {
-        return features.map((feature: PhotonFeature) => {
-          const properties = feature.properties || {}
-          const displayName = [
-            properties.name,
-            properties.city,
-            properties.state,
-            properties.country
-          ].filter(Boolean).join(', ')
-          return {
-            ...feature,
-            properties: { ...properties, display_name: displayName }
-          }
-        })
-      }
-    }
-  } catch {
-    // Fall through to the rate-limited Nominatim fallback below.
-  }
-
   return searchNominatimPlaces(query, bias)
 }
 
@@ -574,7 +549,10 @@ function DayInteractiveMap({
             nearbyCandidates.push(...getNearbyCandidates(features, destinationCenter))
           }
 
-          const bestMatch = nearbyCandidates.sort((a, b) => a.distance - b.distance)[0]
+          // getNearbyCandidates already ranks destination-matching results first,
+          // then sorts by distance. Do not re-sort by distance alone here, or a
+          // closer result from the wrong area could replace the correct landmark.
+          const bestMatch = nearbyCandidates[0]
           if (bestMatch) {
             resolved.push({
               name: originalName || cleanedName,
