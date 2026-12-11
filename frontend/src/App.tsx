@@ -291,6 +291,112 @@ type PhotonFeature = {
   properties?: Record<string, unknown>
 }
 
+// Share one Nominatim request queue across every day map. This prevents
+// multiple itinerary maps from sending overlapping requests on first render.
+let nominatimRequestQueue: Promise<void> = Promise.resolve()
+let lastNominatimRequestAt = 0
+
+function searchNominatimPlaces(
+  query: string,
+  bias?: { lat: number; lon: number }
+): Promise<PhotonFeature[]> {
+  const request = nominatimRequestQueue.then(async () => {
+    const elapsed = Date.now() - lastNominatimRequestAt
+    const wait = Math.max(0, 1100 - elapsed)
+    if (wait) {
+      await new Promise(resolve => window.setTimeout(resolve, wait))
+    }
+
+    const params = new URLSearchParams({
+      q: query,
+      format: 'jsonv2',
+      limit: '10',
+      addressdetails: '1',
+      countrycodes: 'in',
+      'accept-language': 'en'
+    })
+
+    if (bias) {
+      // A soft viewbox ranks nearby places higher without excluding them.
+      params.set(
+        'viewbox',
+        `${bias.lon - 1.2},${bias.lat + 1.2},${bias.lon + 1.2},${bias.lat - 1.2}`
+      )
+    }
+
+    lastNominatimRequestAt = Date.now()
+    const response = await fetch(
+      `https://nominatim.openstreetmap.org/search?${params.toString()}`,
+      { headers: { Accept: 'application/json' } }
+    )
+
+    if (response.status === 429) {
+      throw new Error('The map place-search service is busy. Please wait a minute and try again.')
+    }
+    if (!response.ok) {
+      throw new Error(`Place search failed (${response.status}). Please try again.`)
+    }
+
+    const data = await response.json()
+    return (Array.isArray(data) ? data : []).map((item: any) => ({
+      geometry: { coordinates: [Number(item.lon), Number(item.lat)] },
+      properties: {
+        name: item.name,
+        display_name: item.display_name,
+        type: item.type,
+        class: item.class
+      }
+    })) as PhotonFeature[]
+  })
+
+  // Keep the queue usable after a failed request while returning the original
+  // rejection to the map that made the request.
+  nominatimRequestQueue = request.then(() => undefined, () => undefined)
+  return request
+}
+
+// Photon is the primary geocoder because it handles partial and landmark
+// names more reliably in mobile browsers. Nominatim remains a fallback.
+async function searchMapPlaces(
+  query: string,
+  bias?: { lat: number; lon: number }
+): Promise<PhotonFeature[]> {
+  const params = new URLSearchParams({ q: query, limit: '10', lang: 'en' })
+  if (bias) {
+    params.set('lat', String(bias.lat))
+    params.set('lon', String(bias.lon))
+  }
+
+  try {
+    const response = await fetch(`https://photon.komoot.io/api/?${params.toString()}`, {
+      headers: { Accept: 'application/json' }
+    })
+    if (response.ok) {
+      const data = await response.json()
+      const features = Array.isArray(data?.features) ? data.features : []
+      if (features.length > 0) {
+        return features.map((feature: PhotonFeature) => {
+          const properties = feature.properties || {}
+          const displayName = [
+            properties.name,
+            properties.city,
+            properties.state,
+            properties.country
+          ].filter(Boolean).join(', ')
+          return {
+            ...feature,
+            properties: { ...properties, display_name: displayName }
+          }
+        })
+      }
+    }
+  } catch {
+    // Fall through to the rate-limited Nominatim fallback below.
+  }
+
+  return searchNominatimPlaces(query, bias)
+}
+
 function distanceBetweenKm(
   first: { lat: number; lon: number },
   second: { lat: number; lon: number }
@@ -367,41 +473,44 @@ function DayInteractiveMap({
   useEffect(() => {
     let cancelled = false
 
-    // Use Nominatim instead of Photon. The deployed browser was receiving
-    // ERR_CONNECTION_REFUSED from photon.komoot.io. Nominatim returns the
-    // same coordinates in a different response shape, normalized below.
-    async function searchMapPlaces(query: string, bias?: { lat: number; lon: number }) {
-      const params = new URLSearchParams({
-        q: query,
-        format: 'jsonv2',
-        limit: '8',
-        addressdetails: '1',
-        countrycodes: 'in'
-      })
+    function cleanPlaceName(value: string) {
+      return value
+        .replace(/\([^)]*\)/g, ' ')
+        .replace(/^(visit|explore|discover|enjoy|see|go to|stop at|spend time at)\s+/i, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+    }
 
-      if (bias) {
-        // A soft viewbox prioritizes the selected destination without
-        // excluding nearby matches that fall just outside the box.
-        params.set('viewbox', `${bias.lon - 1},${bias.lat + 1},${bias.lon + 1},${bias.lat - 1}`)
-      }
-
-      const response = await fetch(
-        `https://nominatim.openstreetmap.org/search?${params.toString()}`,
-        { headers: { Accept: 'application/json' } }
-      )
-
-      if (response.status === 429) {
-        throw new Error('The map place-search service is busy. Please wait a moment and try again.')
-      }
-      if (!response.ok) {
-        throw new Error(`Place search failed (${response.status}). Please try again.`)
-      }
-
-      const data = await response.json()
-      return (Array.isArray(data) ? data : []).map((item: any) => ({
-        geometry: { coordinates: [Number(item.lon), Number(item.lat)] },
-        properties: { name: item.name, display_name: item.display_name }
-      })) as PhotonFeature[]
+    function getNearbyCandidates(
+      features: PhotonFeature[],
+      center: { lat: number; lon: number }
+    ) {
+      return features
+        .map(feature => {
+          const point = getFeatureCoordinates(feature)
+          if (!point) return null
+          const displayName = String(feature.properties?.display_name || '')
+          return {
+            ...point,
+            displayName,
+            distance: distanceBetweenKm(center, point)
+          }
+        })
+        .filter(
+          (point): point is {
+            lat: number
+            lon: number
+            displayName: string
+            distance: number
+          } => point !== null && point.distance <= 100
+        )
+        .sort((a, b) => {
+          // Prefer a result whose full address actually mentions the requested
+          // destination, then choose the nearest plausible result.
+          const aMatchesDestination = a.displayName.toLowerCase().includes(destination.toLowerCase()) ? 0 : 1
+          const bMatchesDestination = b.displayName.toLowerCase().includes(destination.toLowerCase()) ? 0 : 1
+          return aMatchesDestination - bMatchesDestination || a.distance - b.distance
+        })
     }
 
     async function loadMapStops() {
@@ -412,75 +521,83 @@ function DayInteractiveMap({
       setRouteLine([])
 
       try {
-        // First locate the destination. Every itinerary stop must be near this point.
-        const destinationFeatures = await searchMapPlaces(`${destination}, India`)
+        const destinationQuery = destination.trim()
+        const destinationFeatures = await searchMapPlaces(`${destinationQuery}, India`)
         const destinationCandidates = destinationFeatures
-          .map((feature) => getFeatureCoordinates(feature))
+          .map(feature => getFeatureCoordinates(feature))
           .filter((point): point is { lat: number; lon: number } => point !== null)
 
         if (destinationCandidates.length === 0) {
-          throw new Error(`We could not identify "${destination}" as a map location.`)
+          throw new Error(`We could not identify "${destinationQuery}" as a map location.`)
         }
 
-        const destinationCenter = destinationCandidates[0]
-        const resolved: MapStop[] = []
+        // Prefer a result explicitly named for the destination, not an
+        // unrelated nearby administrative result returned first.
+        const destinationMatch = destinationFeatures.find(feature => {
+          const name = String(feature.properties?.name || '').toLowerCase()
+          const display = String(feature.properties?.display_name || '').toLowerCase()
+          const target = destinationQuery.toLowerCase()
+          return name === target || display.startsWith(`${target},`) || display.includes(`${target},`)
+        })
+        const destinationCenter =
+          getFeatureCoordinates(destinationMatch) || destinationCandidates[0]
 
-        for (const activity of day.activities || []) {
+        const resolved: MapStop[] = []
+        const activities = day.activities || []
+
+        for (const activity of activities) {
           if (cancelled) return
 
-          // Include the destination in the search phrase first. This reduces
-          // same-name matches from other cities or countries.
-          const contextualFeatures = await searchMapPlaces(
-            `${activity.name}, ${destination}, India`,
-            destinationCenter
-          )
-          const features = contextualFeatures.length > 0
-            ? contextualFeatures
-            : await searchMapPlaces(activity.name, destinationCenter)
-          const nearbyCandidates = features
-            .map((feature) => {
-              const point = getFeatureCoordinates(feature)
-              if (!point) return null
+          const originalName = String(activity.name || '').trim()
+          const cleanedName = cleanPlaceName(originalName)
+          const nearbyCandidates: ReturnType<typeof getNearbyCandidates> = []
 
-              return {
-                ...point,
-                distance: distanceBetweenKm(destinationCenter, point)
-              }
-            })
-            .filter(
-              (point): point is { lat: number; lon: number; distance: number } =>
-                point !== null && point.distance <= 85
+          // First search the full itinerary name in the destination. If that
+          // fails, retry once with a cleaned name to avoid excessive requests.
+          if (originalName) {
+            const features = await searchMapPlaces(
+              `${originalName}, ${destinationQuery}, India`,
+              destinationCenter
             )
-            .sort((a, b) => a.distance - b.distance)
+            nearbyCandidates.push(...getNearbyCandidates(features, destinationCenter))
+          }
 
-          // Reject same-named places outside the selected destination region.
-          const bestMatch = nearbyCandidates[0]
+          if (nearbyCandidates.length === 0 && cleanedName && cleanedName !== originalName) {
+            const features = await searchMapPlaces(`${cleanedName}, ${destinationQuery}`, destinationCenter)
+            nearbyCandidates.push(...getNearbyCandidates(features, destinationCenter))
+          }
+
+          // Some AI itinerary labels combine multiple landmarks or add an
+          // activity description. Try the plain landmark name as a final lookup.
+          if (nearbyCandidates.length === 0 && originalName) {
+            const features = await searchMapPlaces(originalName, destinationCenter)
+            nearbyCandidates.push(...getNearbyCandidates(features, destinationCenter))
+          }
+
+          const bestMatch = nearbyCandidates.sort((a, b) => a.distance - b.distance)[0]
           if (bestMatch) {
             resolved.push({
-              name: activity.name,
+              name: originalName || cleanedName,
               lat: bestMatch.lat,
               lon: bestMatch.lon
             })
           }
-
-          // Keep requests spaced to avoid hammering the public geocoder.
-          await new Promise((resolve) => window.setTimeout(resolve, 1100))
         }
 
         if (cancelled) return
 
         if (resolved.length === 0) {
           setMapError(
-            `We could not find any itinerary stops near ${destination}. Check the place names or try generating the trip again.`
+            `We could not match the itinerary place names near ${destinationQuery}. Try generating the trip again, or use more specific landmark names.`
           )
           return
         }
 
         setStops(resolved)
 
-        if (resolved.length < day.activities.length) {
+        if (resolved.length < activities.length) {
           setRouteNote(
-            'Some itinerary names could not be matched confidently near the destination, so only verified nearby stops are shown.'
+            `Showing ${resolved.length} of ${activities.length} itinerary stops. Some AI-generated names could not be matched to verified map locations.`
           )
         }
 
@@ -491,7 +608,7 @@ function DayInteractiveMap({
             )
           )
 
-          // Avoid drawing a misleading route between geographically distant matches.
+          // Do not draw a misleading route between geographically distant matches.
           if (longestLeg > 150) {
             setRouteNote(
               'The matched stops are too far apart for a reliable day route. Numbered locations are shown without connecting them.'
@@ -501,7 +618,7 @@ function DayInteractiveMap({
 
           try {
             const coordinates = resolved
-              .map((stop) => `${stop.lon},${stop.lat}`)
+              .map(stop => `${stop.lon},${stop.lat}`)
               .join(';')
             const routeResponse = await fetch(
               `https://router.project-osrm.org/route/v1/driving/${coordinates}?overview=full&geometries=geojson`
@@ -519,20 +636,14 @@ function DayInteractiveMap({
                   )
                 )
               } else {
-                setRouteNote(
-                  'Road directions are unavailable. The verified stops are shown without a route line.'
-                )
+                setRouteNote('Road directions are unavailable. The verified stops are shown without a route line.')
               }
             } else {
-              setRouteNote(
-                'Road directions are unavailable. The verified stops are shown without a route line.'
-              )
+              setRouteNote('Road directions are unavailable. The verified stops are shown without a route line.')
             }
           } catch {
             if (!cancelled) {
-              setRouteNote(
-                'Road directions are unavailable. The verified stops are shown without a route line.'
-              )
+              setRouteNote('Road directions are unavailable. The verified stops are shown without a route line.')
             }
           }
         }
@@ -589,9 +700,9 @@ function DayInteractiveMap({
           <span className="tripora-map-spinner" />
           <span>Finding and checking stops near {destination}...</span>
         </div>
-      ) : mapError ? (
+      ) : mapError || stops.length === 0 ? (
         <div className="tripora-map-message tripora-map-error" role="alert">
-          <span>{mapError}</span>
+          <span>{mapError || 'No itinerary locations could be placed on the map.'}</span>
           <button
             type="button"
             className="tripora-map-retry"
